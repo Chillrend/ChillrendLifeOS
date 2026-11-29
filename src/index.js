@@ -150,7 +150,20 @@ client.on('interactionCreate', async interaction => {
         return;
     }
 
-    // 3. Handle dashboard components (Quick Action, select menu & buttons)
+    // 3. Handle ZZZ Simulator interactive session buttons
+    if (interaction.isButton() && interaction.customId.startsWith('zzz_sim:')) {
+        const command = client.commands.get('zzz-sim');
+        if (!command) return;
+
+        try {
+            await command.handleComponent(interaction);
+        } catch (error) {
+            console.error('ZZZ Sim Component Error:', error);
+        }
+        return;
+    }
+
+    // 4. Handle dashboard components (Quick Action, select menu & buttons)
     if (interaction.isButton() || interaction.isStringSelectMenu()) {
         // Exclude buttons managed by local awaitMessageComponent flows
         if (interaction.customId === 'answer_grill_question') return;

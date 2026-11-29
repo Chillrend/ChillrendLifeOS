@@ -275,9 +275,20 @@ function runSimulation({
     const wengineFirstTable = WENGINE_S_TABLES[wenginePity];
     const wengineZeroTable = WENGINE_S_TABLES[0];
 
+    let hardGuarantee = 0;
+    if (agentCopiesNeeded > 0) {
+        const firstCopyMax = (AGENT_CONFIG.hardPity - agentPity) + (agentGuaranteed ? 0 : AGENT_CONFIG.hardPity);
+        hardGuarantee += firstCopyMax + (agentCopiesNeeded - 1) * (AGENT_CONFIG.hardPity * 2);
+    }
+    if (wengineCopiesNeeded > 0) {
+        const firstCopyMax = (WENGINE_CONFIG.hardPity - wenginePity) + (wengineGuaranteed ? 0 : WENGINE_CONFIG.hardPity);
+        hardGuarantee += firstCopyMax + (wengineCopiesNeeded - 1) * (WENGINE_CONFIG.hardPity * 2);
+    }
+
     let successCount = 0;
     let sumNetPulls = 0;
     let sumGrossPulls = 0;
+    let sumLeftoverOnSuccess = 0;
     let maxPulls = 0;
 
     for (let i = 0; i < iterations; i++) {
@@ -436,14 +447,24 @@ function runSimulation({
         results[i] = pullsNeeded;
         sumNetPulls += pullsNeeded;
         sumGrossPulls += grossPulls;
-        if (pullsNeeded <= pulls) successCount++;
+        if (pullsNeeded <= pulls) {
+            successCount++;
+            sumLeftoverOnSuccess += (pulls - pullsNeeded);
+        }
         if (pullsNeeded > maxPulls) maxPulls = pullsNeeded;
     }
 
-    // O(N) frequency histogram over Uint16Array for exact percentiles
+    // O(N) frequency histogram over Uint16Array for exact percentiles & CDF curve
     const histogram = new Uint32Array(maxPulls + 1);
     for (let i = 0; i < iterations; i++) {
         histogram[results[i]]++;
+    }
+
+    const cdf = new Float32Array(maxPulls + 1);
+    let runningCount = 0;
+    for (let v = 0; v <= maxPulls; v++) {
+        runningCount += histogram[v];
+        cdf[v] = (runningCount / iterations) * 100;
     }
 
     const getPercentile = (fraction) => {
@@ -465,6 +486,10 @@ function runSimulation({
         successRate: (successCount / iterations) * 100,
         mean: sumNetPulls / iterations,
         meanGross: sumGrossPulls / iterations,
+        meanLeftoverOnSuccess: successCount > 0 ? sumLeftoverOnSuccess / successCount : 0,
+        hardGuarantee,
+        maxPulls,
+        cdf,
         percentiles: {
             p50: getPercentile(0.50),
             p75: getPercentile(0.75),
@@ -475,9 +500,190 @@ function runSimulation({
     };
 }
 
+/**
+ * Returns the exact S-Rank probability at a given 1-based pity pull number.
+ */
+function getSRankRate(pityPull, config) {
+    if (pityPull < config.softPityStart) return config.baseRate;
+    if (pityPull < config.hardPity) {
+        return Math.min(1, config.baseRate + (pityPull - config.softPityStart + 1) * config.softPityStep);
+    }
+    return 1.0;
+}
+
+/**
+ * Simulates one live pull-by-pull gacha session with the user's exact budget.
+ * Stops when the target is reached or when all tapes (including converted cashback) run out.
+ */
+function simulateSingleSession({
+    pulls,
+    targetMindscape = 0,
+    targetWengine = 0,
+    agentPity = 0,
+    agentGuaranteed = false,
+    wenginePity = 0,
+    wengineGuaranteed = false,
+    cashback = true,
+}) {
+    const agentCopiesNeeded = targetMindscape >= 0 ? targetMindscape + 1 : 0;
+    const wengineCopiesNeeded = targetWengine > 0 ? targetWengine : 0;
+
+    if (agentCopiesNeeded === 0 && wengineCopiesNeeded === 0) {
+        throw new Error('At least one target must be selected.');
+    }
+
+    let tapesRemaining = pulls;
+    let totalPullsSpent = 0;
+    let signals = 0;
+    let totalSignalsEarned = 0;
+    let cashbackTapesEarned = 0;
+
+    let agentCopies = 0;
+    let curAgentPity = agentPity;
+    let curAgentGuaranteed = agentGuaranteed;
+    let agentARankPity = 0;
+
+    let wengineCopies = 0;
+    let curWenginePity = wenginePity;
+    let curWengineGuaranteed = wengineGuaranteed;
+    let wengineARankPity = 0;
+
+    const events = [];
+
+    const addSignals = (amount) => {
+        if (!cashback || amount <= 0) return;
+        signals += amount;
+        totalSignalsEarned += amount;
+        while (signals >= SIGNALS_PER_TAPE) {
+            signals -= SIGNALS_PER_TAPE;
+            tapesRemaining++;
+            cashbackTapesEarned++;
+        }
+    };
+
+    // 1. Pull Exclusive Channel until agentCopies === agentCopiesNeeded or out of tapes
+    while (agentCopies < agentCopiesNeeded && tapesRemaining > 0) {
+        tapesRemaining--;
+        totalPullsSpent++;
+        curAgentPity++;
+        agentARankPity++;
+
+        const sRate = getSRankRate(curAgentPity, AGENT_CONFIG);
+        if (Math.random() < sRate) {
+            const hitPity = curAgentPity;
+            curAgentPity = 0;
+            const wasGuaranteed = curAgentGuaranteed;
+            const wonFeatured = wasGuaranteed || Math.random() < AGENT_CONFIG.featuredRate;
+
+            if (wonFeatured) {
+                const mindscapeHit = agentCopies; // 0 = M0, 1 = M1, ...
+                if (agentCopies > 0) addSignals(SIGNALS_S_RANK_DUP);
+                agentCopies++;
+                curAgentGuaranteed = false;
+                events.push({
+                    pullNumber: totalPullsSpent,
+                    pity: hitPity,
+                    channel: 'agent',
+                    featured: true,
+                    wasGuaranteed,
+                    label: `Featured Agent (M${mindscapeHit})`,
+                });
+            } else {
+                addSignals(SIGNALS_S_RANK_DUP);
+                curAgentGuaranteed = true;
+                events.push({
+                    pullNumber: totalPullsSpent,
+                    pity: hitPity,
+                    channel: 'agent',
+                    featured: false,
+                    wasGuaranteed: false,
+                    label: 'Standard S-Rank Agent',
+                });
+            }
+        } else {
+            const aRate = agentARankPity >= 10 ? 1.0 : AGENT_CONFIG.aRankBaseRate;
+            if (Math.random() < aRate) {
+                agentARankPity = 0;
+                const sig = Math.random() < AGENT_CONFIG.aRankM6Rate ? SIGNALS_A_RANK_M6 : SIGNALS_A_RANK_DUP;
+                addSignals(sig);
+            }
+        }
+    }
+
+    // 2. Pull W-Engine Channel once agent target is satisfied
+    while (agentCopies >= agentCopiesNeeded && wengineCopies < wengineCopiesNeeded && tapesRemaining > 0) {
+        tapesRemaining--;
+        totalPullsSpent++;
+        curWenginePity++;
+        wengineARankPity++;
+
+        const sRate = getSRankRate(curWenginePity, WENGINE_CONFIG);
+        if (Math.random() < sRate) {
+            const hitPity = curWenginePity;
+            curWenginePity = 0;
+            const wasGuaranteed = curWengineGuaranteed;
+            const wonFeatured = wasGuaranteed || Math.random() < WENGINE_CONFIG.featuredRate;
+
+            addSignals(SIGNALS_S_RANK_DUP); // Every S-Rank W-Engine grants 40 Residual Signals
+
+            if (wonFeatured) {
+                wengineCopies++;
+                curWengineGuaranteed = false;
+                events.push({
+                    pullNumber: totalPullsSpent,
+                    pity: hitPity,
+                    channel: 'wengine',
+                    featured: true,
+                    wasGuaranteed,
+                    label: `Signature W-Engine (W${wengineCopies})`,
+                });
+            } else {
+                curWengineGuaranteed = true;
+                events.push({
+                    pullNumber: totalPullsSpent,
+                    pity: hitPity,
+                    channel: 'wengine',
+                    featured: false,
+                    wasGuaranteed: false,
+                    label: 'Standard S-Rank W-Engine',
+                });
+            }
+        } else {
+            const aRate = wengineARankPity >= 10 ? 1.0 : WENGINE_CONFIG.aRankBaseRate;
+            if (Math.random() < aRate) {
+                wengineARankPity = 0;
+                const sig = Math.random() < WENGINE_CONFIG.aRankM6Rate ? SIGNALS_A_RANK_M6 : SIGNALS_A_RANK_DUP;
+                addSignals(sig);
+            }
+        }
+    }
+
+    const success = agentCopies >= agentCopiesNeeded && wengineCopies >= wengineCopiesNeeded;
+
+    return {
+        success,
+        startingPulls: pulls,
+        totalPullsSpent,
+        tapesRemaining,
+        cashbackTapesEarned,
+        remainingSignals: signals,
+        totalSignalsEarned,
+        agentCopies,
+        agentCopiesNeeded,
+        wengineCopies,
+        wengineCopiesNeeded,
+        endingAgentPity: curAgentPity,
+        endingAgentGuaranteed: curAgentGuaranteed,
+        endingWenginePity: curWenginePity,
+        endingWengineGuaranteed: curWengineGuaranteed,
+        events,
+    };
+}
+
 module.exports = {
     DEFAULT_ITERATIONS,
     AGENT_CONFIG,
     WENGINE_CONFIG,
     runSimulation,
+    simulateSingleSession,
 };
