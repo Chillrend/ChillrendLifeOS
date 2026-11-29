@@ -1,6 +1,8 @@
 const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { runSimulation } = require('../../services/zzzSimulator');
 
+const POLYCHROMES_PER_PULL = 160;
+
 /**
  * Formats the target string, e.g. "M0", "M2W1", or "W1".
  */
@@ -49,10 +51,16 @@ module.exports = {
         .setDescription('Run a 1,000,000-iteration Monte Carlo gacha simulation for Zenless Zone Zero.')
         .addIntegerOption(option =>
             option.setName('pulls')
-                .setDescription('Available Encrypted Master Tapes (1-2000).')
-                .setRequired(true)
-                .setMinValue(1)
+                .setDescription('Available Encrypted Master Tapes (0-2000). Added to polychromes.')
+                .setRequired(false)
+                .setMinValue(0)
                 .setMaxValue(2000))
+        .addIntegerOption(option =>
+            option.setName('polychromes')
+                .setDescription('Available Polychromes (160 = 1 pull). Added to pulls.')
+                .setRequired(false)
+                .setMinValue(0)
+                .setMaxValue(320000))
         .addIntegerOption(option =>
             option.setName('target_mindscape')
                 .setDescription('Target agent Mindscape (-1 = skip, 0 = M0, 2 = M2, up to 6). Default: 0.')
@@ -94,7 +102,11 @@ module.exports = {
         await interaction.deferReply();
 
         try {
-            const pulls = interaction.options.getInteger('pulls', true);
+            const tapes = interaction.options.getInteger('pulls') ?? 0;
+            const polychromes = interaction.options.getInteger('polychromes') ?? 0;
+            const polychromePulls = Math.floor(polychromes / POLYCHROMES_PER_PULL);
+            const totalPulls = tapes + polychromePulls;
+
             const targetMindscape = interaction.options.getInteger('target_mindscape') ?? 0;
             const targetWengine = interaction.options.getInteger('target_wengine') ?? 0;
             const agentPity = interaction.options.getInteger('agent_pity') ?? 0;
@@ -103,6 +115,12 @@ module.exports = {
             const wengineGuaranteed = interaction.options.getBoolean('wengine_guaranteed') ?? false;
             const cashback = interaction.options.getBoolean('cashback') ?? true;
 
+            if (totalPulls < 1) {
+                return await interaction.editReply({
+                    content: '⚠️ You need at least **1 pull** to simulate. Provide `pulls` (tapes) or at least `160` `polychromes`.',
+                });
+            }
+
             if (targetMindscape === -1 && targetWengine === 0) {
                 return await interaction.editReply({
                     content: '⚠️ Nothing to simulate! Set `target_mindscape` to `0` or higher, or `target_wengine` to `1` or higher.',
@@ -110,7 +128,7 @@ module.exports = {
             }
 
             const result = runSimulation({
-                pulls,
+                pulls: totalPulls,
                 targetMindscape,
                 targetWengine,
                 agentPity,
@@ -124,6 +142,14 @@ module.exports = {
             const rateText = formatSuccessRate(result.successCount, result.iterations, result.successRate);
             const progressBar = buildProgressBar(result.successRate);
             const { p50, p75, p90, p99 } = result.percentiles;
+
+            let budgetBreakdown = '';
+            if (polychromes > 0) {
+                const parts = [];
+                if (tapes > 0) parts.push(`${tapes.toLocaleString('en-US')} tapes`);
+                parts.push(`${polychromes.toLocaleString('en-US')} polychromes → ${polychromePulls.toLocaleString('en-US')} pulls`);
+                budgetBreakdown = `\n*(${parts.join(' + ')})*`;
+            }
 
             const benchmarksLines = [
                 `• **Mean:** ${result.mean.toFixed(1)} pulls`,
@@ -148,7 +174,7 @@ module.exports = {
                 .addFields(
                     {
                         name: 'Success Rate',
-                        value: `**${rateText}** chance to hit **${targetLabel}** with **${pulls.toLocaleString('en-US')}** pulls\n\`${progressBar} ${rateText}\``,
+                        value: `**${rateText}** chance to hit **${targetLabel}** with **${totalPulls.toLocaleString('en-US')}** pulls${budgetBreakdown}\n\`${progressBar} ${rateText}\``,
                         inline: false,
                     },
                     {
