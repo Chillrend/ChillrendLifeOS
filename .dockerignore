@@ -6,4 +6,5 @@ npm-debug.log
 docker-compose.yml
 README.md
 actual-data/
+data/
 .env
