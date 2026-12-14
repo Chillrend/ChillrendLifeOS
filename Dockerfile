@@ -48,4 +48,4 @@ RUN rm -rf /root/.cache/puppeteer && npx puppeteer browsers install chrome
 
 EXPOSE 3000
 
-CMD ["npm", "run", "dev"]
+CMD ["node", "src/index.js"]

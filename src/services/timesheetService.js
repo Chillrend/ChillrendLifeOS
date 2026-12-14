@@ -7,7 +7,10 @@ const db = require('../db/database');
 const vncDisplayService = require('./vncDisplayService');
 const sessionManager = require('./timesheetSessionManager');
 
-puppeteer.use(StealthPlugin());
+const stealth = StealthPlugin();
+// Disable user-agent-override to prevent TargetCloseError unhandled rejections during startup tab cleanup on headful Xvfb Chrome
+stealth.enabledEvasions.delete('user-agent-override');
+puppeteer.use(stealth);
 
 const DEFAULT_SESSION_TIMEOUT_MS = parseInt(process.env.TIMESHEET_SESSION_TIMEOUT_MS || String(5 * 60 * 1000), 10);
 
@@ -423,6 +426,8 @@ class TimesheetService {
 
       const existingPages = await browser.pages();
       const page = existingPages.length > 0 ? existingPages[0] : await browser.newPage();
+      // Let puppeteer-extra's async targetcreated hooks settle before closing any extra startup tabs
+      await wait(500);
       await this.focusPortalTab(browser, page);
 
       const userAgent = await page.evaluate(() => navigator.userAgent);

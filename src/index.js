@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const actualService = require('./services/actualService');
 const db = require('./db/database');
 const timesheetRoutes = require('./routes/timesheet');
+const vncDisplayService = require('./services/vncDisplayService');
 
 // --- Configuration ---
 const PORT = process.env.PORT || 3000;
@@ -195,3 +196,28 @@ server.listen(PORT, () => {
 });
 
 client.login(process.env.DISCORD_TOKEN);
+
+// --- Fatal Error Handling (clean up child Xvfb/VNC processes & exit for Docker restart) ---
+let isShuttingDown = false;
+async function handleFatalError(label, error) {
+    console.error(`[Fatal] ${label}:`, error);
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    try {
+        await Promise.race([
+            vncDisplayService.stopAll().catch(() => {}),
+            new Promise(resolve => setTimeout(resolve, 3000))
+        ]);
+    } finally {
+        process.exit(1);
+    }
+}
+
+process.on('unhandledRejection', (reason) => {
+    handleFatalError('Unhandled Rejection', reason);
+});
+
+process.on('uncaughtException', (error) => {
+    handleFatalError('Uncaught Exception', error);
+});

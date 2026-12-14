@@ -3,6 +3,19 @@ const { generateDailyLog } = require('../../services/taskSummarizer');
 const timesheetService = require('../../services/timesheetService');
 const { buildDailyLogEmbeds } = require('../../utils/dailyLogEmbed');
 
+async function updateEphemeralStatus(interaction, state, payload) {
+    if (state.msgId) {
+        try {
+            await interaction.webhook.editMessage(state.msgId, payload);
+            return;
+        } catch (err) {
+            console.warn('[Daily] Could not edit ephemeral status message, sending new ephemeral follow-up:', err.message);
+        }
+    }
+    const followUpMsg = await interaction.followUp({ ...payload, ephemeral: true });
+    state.msgId = followUpMsg.id;
+}
+
 module.exports = {
     data: new SlashCommandBuilder()
         .setName('daily')
@@ -17,6 +30,8 @@ module.exports = {
                 .setRequired(false)),
     async execute(interaction) {
         await interaction.deferReply();
+        let hasSentPublicReply = false;
+        const ephemeralState = { msgId: null };
 
         try {
             const dateString = interaction.options.getString('date');
@@ -26,6 +41,7 @@ module.exports = {
             const result = await generateDailyLog(dateString);
 
             if (result.noTasks) {
+                hasSentPublicReply = true;
                 return await interaction.editReply(`No relevant completed or in-progress tasks found for ${result.displayDate} in Vikunja.`);
             }
 
@@ -38,6 +54,7 @@ module.exports = {
             });
 
             await interaction.editReply({ embeds: [embeds[0]] });
+            hasSentPublicReply = true;
             for (let i = 1; i < embeds.length; i++) {
                 await interaction.followUp({ embeds: [embeds[i]] });
             }
@@ -46,6 +63,8 @@ module.exports = {
             if (shouldSubmit) {
                 // Send an ephemeral followUp message so only the user sees it, and they can dismiss it
                 const msg = await interaction.followUp({ content: '⏳ Submitting logs to the portal via Puppeteer... Please wait.', ephemeral: true });
+                ephemeralState.msgId = msg.id;
+
                 const submitResult = await timesheetService.submitDailyLogs(tasks, result.targetDate, {
                     onVerificationRequired: async ({ url, reason, expiresInSeconds }) => {
                         const mins = Math.max(1, Math.round(expiresInSeconds / 60));
@@ -55,7 +74,7 @@ module.exports = {
                                 .setStyle(ButtonStyle.Link)
                                 .setURL(url)
                         );
-                        await interaction.webhook.editMessage(msg.id, {
+                        await updateEphemeralStatus(interaction, ephemeralState, {
                             content: `🛡️ **Verification Required:** ${reason}\nOpen the live browser below to click Cloudflare / log in (expires in ~${mins} min). Automation will resume automatically.`,
                             components: [row]
                         });
@@ -63,16 +82,22 @@ module.exports = {
                 });
                 
                 if (submitResult.success) {
-                    await interaction.webhook.editMessage(msg.id, { content: `✅ **Success:** ${submitResult.message}`, components: [] });
+                    await updateEphemeralStatus(interaction, ephemeralState, { content: `✅ **Success:** ${submitResult.message}`, components: [] });
                 } else {
-                    await interaction.webhook.editMessage(msg.id, { content: `❌ **Failed:** ${submitResult.message}`, components: [] });
+                    await updateEphemeralStatus(interaction, ephemeralState, { content: `❌ **Failed:** ${submitResult.message}`, components: [] });
                 }
             }
 
 
         } catch (error) {
             console.error('Daily Command Error:', error);
-            await interaction.editReply({ content: `❌ Error: ${error.message}` });
+            if (!hasSentPublicReply) {
+                await interaction.deleteReply().catch(() => {});
+            }
+            await updateEphemeralStatus(interaction, ephemeralState, {
+                content: `❌ Error: ${error.message}`,
+                components: []
+            }).catch(() => {});
         }
     },
 };
