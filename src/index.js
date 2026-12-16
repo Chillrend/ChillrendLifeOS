@@ -50,10 +50,20 @@ const generateToken = (id) => {
     .digest('hex');
 };
 
-// --- Security Middleware ---
+// --- Security Helpers ---
 const isOwner = (interaction) => {
     return interaction.user.id === process.env.OWNER_ID;
 };
+
+const isPublicCommand = (command) => {
+    return command?.access === 'public';
+};
+
+// Public interactive button prefixes mapped to their owning command
+const PUBLIC_COMPONENT_ROUTES = [
+    { prefix: 'zzz_sim:', commandName: 'zzz-sim' },
+    { prefix: 'genshin_sim:', commandName: 'genshin-sim' },
+];
 
 // --- Discord Events ---
 client.once('ready', () => {
@@ -63,15 +73,7 @@ client.once('ready', () => {
 });
 
 client.on('interactionCreate', async interaction => {
-    // Security Check
-    if (!isOwner(interaction)) {
-        if (interaction.isRepliable()) {
-            return interaction.reply({ content: '⛔ Private bot. Access denied.', ephemeral: true });
-        }
-        return;
-    }
-
-    // 1. Handle Slash Commands & Autocomplete
+    // 1. Handle Slash Commands & Autocomplete (per-command access control)
     if (interaction.isChatInputCommand() || interaction.isAutocomplete()) {
         let commandName = interaction.commandName;
         if (isDev && commandName.startsWith('dev-')) commandName = commandName.slice(4);
@@ -79,18 +81,60 @@ client.on('interactionCreate', async interaction => {
         const command = client.commands.get(commandName);
         if (!command) return;
 
+        if (!isPublicCommand(command)) {
+            if (!isOwner(interaction)) {
+                if (interaction.isRepliable()) {
+                    return interaction.reply({ content: '⛔ Private command. Access denied.', ephemeral: true });
+                }
+                return;
+            }
+
+            if (!isDev && interaction.inGuild()) {
+                if (interaction.isRepliable()) {
+                    return interaction.reply({ content: '⛔ This private command is only available in DMs.', ephemeral: true });
+                }
+                return;
+            }
+        }
+
         try {
             if (interaction.isAutocomplete()) await command.autocomplete(interaction);
             else await command.execute(interaction);
         } catch (error) {
             console.error(error);
-            const msg = { content: 'Error executing command!', ephemeral: true };
-            interaction.replied || interaction.deferred ? await interaction.followUp(msg) : await interaction.reply(msg);
+            if (interaction.isRepliable()) {
+                const msg = { content: 'Error executing command!', ephemeral: true };
+                interaction.replied || interaction.deferred ? await interaction.followUp(msg) : await interaction.reply(msg);
+            }
         }
         return;
     }
 
-    // 2. Handle Transaction Action Buttons (Accept, Deny, Modify)
+    // 2. Handle Public Simulator Interactive Buttons (open to guild members; mutation actions check session.userId)
+    if (interaction.isButton()) {
+        const publicRoute = PUBLIC_COMPONENT_ROUTES.find(r => interaction.customId.startsWith(r.prefix));
+        if (publicRoute) {
+            const command = client.commands.get(publicRoute.commandName);
+            if (!command) return;
+
+            try {
+                await command.handleComponent(interaction);
+            } catch (error) {
+                console.error(`${publicRoute.commandName} Component Error:`, error);
+            }
+            return;
+        }
+    }
+
+    // 3. All remaining interactive components (Finance approvals, Quick Action dashboard, etc.) are strictly owner-only
+    if (!isOwner(interaction)) {
+        if (interaction.isRepliable()) {
+            return interaction.reply({ content: '⛔ Private bot action. Access denied.', ephemeral: true });
+        }
+        return;
+    }
+
+    // 4. Handle Transaction Action Buttons (Accept, Deny, Modify)
     if (interaction.isButton() && interaction.customId.startsWith('tx_')) {
         const parts = interaction.customId.split('_');
         const action = parts[1]; // accept, deny, modify
@@ -151,20 +195,7 @@ client.on('interactionCreate', async interaction => {
         return;
     }
 
-    // 3. Handle ZZZ Simulator interactive session buttons
-    if (interaction.isButton() && interaction.customId.startsWith('zzz_sim:')) {
-        const command = client.commands.get('zzz-sim');
-        if (!command) return;
-
-        try {
-            await command.handleComponent(interaction);
-        } catch (error) {
-            console.error('ZZZ Sim Component Error:', error);
-        }
-        return;
-    }
-
-    // 4. Handle dashboard components (Quick Action, select menu & buttons)
+    // 5. Handle dashboard components (Quick Action, select menu & buttons)
     if (interaction.isButton() || interaction.isStringSelectMenu()) {
         // Exclude buttons managed by local awaitMessageComponent flows
         if (interaction.customId === 'answer_grill_question') return;

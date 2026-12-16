@@ -2,6 +2,7 @@ const { SlashCommandBuilder, EmbedBuilder } = require('discord.js');
 const { name, version, description } = require('../../../package.json');
 
 module.exports = {
+    access: 'public',
     data: new SlashCommandBuilder()
         .setName('info')
         .setDescription('Displays information about the bot.'),

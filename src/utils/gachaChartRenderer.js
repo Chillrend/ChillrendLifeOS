@@ -295,13 +295,13 @@ function pickTickStep(maxVal) {
 }
 
 /**
- * Renders a cumulative probability curve PNG buffer from a zzzSimulator result.
+ * Renders a cumulative probability curve PNG buffer from a gacha simulation result.
  *
  * @param {Object} params
  * @param {Float32Array} params.cdf - Cumulative probability (0..100) indexed by pull count
  * @param {number} params.userPulls - User's total available pulls
  * @param {number} params.successRate - Exact success percentage at userPulls (0..100)
- * @param {string} params.targetLabel - E.g. "M0W1"
+ * @param {string} params.targetLabel - E.g. "M0W1" or "C0R1 + C0R1"
  * @param {number} params.accentColor - Hex color (e.g. 0x2ECC71)
  * @param {{ p50: number, p75: number, p90: number, p99: number }} params.percentiles
  * @returns {Buffer} PNG image buffer

@@ -1,6 +1,12 @@
-const crypto = require('node:crypto');
-
-const DEFAULT_ITERATIONS = 1_000_000;
+const {
+    DEFAULT_ITERATIONS,
+    INV_2_32,
+    getFiveStarRate,
+    buildFiveStarTables,
+    buildFourStarCashbackTables,
+    createSeed,
+    summarizeSimulationResults,
+} = require('./gachaEngine');
 
 // Zenless Zone Zero channel constants
 const AGENT_CONFIG = {
@@ -28,190 +34,25 @@ const SIGNALS_A_RANK_DUP = 8;
 const SIGNALS_A_RANK_M6 = 20;
 const SIGNALS_S_RANK_DUP = 40;
 
-/**
- * Builds a Vose Alias table for O(1) exact discrete sampling.
- * @param {Float64Array} probs
- */
-function buildAliasTable(probs) {
-    const n = probs.length;
-    const prob = new Float64Array(n);
-    const alias = new Uint16Array(n);
-    const scaled = new Float64Array(n);
-    const small = [];
-    const large = [];
-
-    let sum = 0;
-    for (let i = 0; i < n; i++) sum += probs[i];
-
-    for (let i = 0; i < n; i++) {
-        scaled[i] = (probs[i] / sum) * n;
-        if (scaled[i] < 1) small.push(i);
-        else large.push(i);
-    }
-
-    while (small.length > 0 && large.length > 0) {
-        const l = small.pop();
-        const g = large.pop();
-        prob[l] = scaled[l];
-        alias[l] = g;
-        scaled[g] = scaled[g] + scaled[l] - 1;
-        if (scaled[g] < 1) small.push(g);
-        else large.push(g);
-    }
-
-    while (large.length > 0) prob[large.pop()] = 1;
-    while (small.length > 0) prob[small.pop()] = 1;
-
-    return { n, prob, alias };
-}
-
-/**
- * Precomputes exact per-pity S-Rank pull-count distributions (for pity 0..hardPity-1).
- * Sampling table[p] returns an index idx in [0, hardPity - p - 1], corresponding to k = idx + 1 pulls.
- */
-function buildSRankTables({ baseRate, softPityStart, softPityStep, hardPity }) {
-    const rates = new Float64Array(hardPity + 1);
-    for (let pull = 1; pull <= hardPity; pull++) {
-        if (pull < softPityStart) {
-            rates[pull] = baseRate;
-        } else if (pull < hardPity) {
-            rates[pull] = Math.min(1, baseRate + (pull - softPityStart + 1) * softPityStep);
-        } else {
-            rates[pull] = 1.0;
-        }
-    }
-
-    const tables = new Array(hardPity);
-    for (let pity = 0; pity < hardPity; pity++) {
-        const len = hardPity - pity;
-        const probs = new Float64Array(len);
-        let survival = 1.0;
-
-        for (let k = 1; k <= len; k++) {
-            const rate = rates[pity + k];
-            probs[k - 1] = survival * rate;
-            survival *= (1 - rate);
-        }
-
-        tables[pity] = buildAliasTable(probs);
-    }
-
-    return tables;
-}
-
-/**
- * Precomputes exact stochastic A-Rank Residual Signal distributions for m = 0..maxNonSRankPulls
- * under ZZZ's 10-pull A-Rank hard pity, yielding 8 signals (A-Rank dup/W-Engine) or 20 signals (M6 Agent).
- */
-function buildARankSignalTables({ aRankBaseRate, aRankM6Rate, hardPity }) {
-    const maxM = hardPity - 1;
-
-    // Stationary distribution of A-Rank pity (0..9)
-    const stay = 1 - aRankBaseRate;
-    const pi = new Float64Array(10);
-    let piSum = 0;
-    for (let p = 0; p < 10; p++) {
-        pi[p] = Math.pow(stay, p);
-        piSum += pi[p];
-    }
-    for (let p = 0; p < 10; p++) pi[p] /= piSum;
-
-    // Signal values are multiples of 4 (8 = 2 units, 20 = 5 units)
-    const dupUnits = SIGNALS_A_RANK_DUP / 4; // 2
-    const m6Units = SIGNALS_A_RANK_M6 / 4;   // 5
-
-    const tables = new Array(maxM + 1);
-    tables[0] = {
-        n: 1,
-        prob: new Float64Array([1]),
-        alias: new Uint16Array([0]),
-        values: new Uint16Array([0]),
-    };
-
-    let maxUnits = 0;
-    let state = Array.from({ length: 10 }, () => new Float64Array(1));
-    for (let p = 0; p < 10; p++) state[p][0] = pi[p];
-
-    for (let m = 1; m <= maxM; m++) {
-        const nextMaxUnits = Math.min(m * m6Units, Math.ceil(m * 1.4) + 40);
-        const nextState = Array.from({ length: 10 }, () => new Float64Array(nextMaxUnits + 1));
-
-        for (let p = 0; p < 10; p++) {
-            const row = state[p];
-            const aProb = p === 9 ? 1.0 : aRankBaseRate;
-            const bProb = 1.0 - aProb;
-            const pDup = aProb * (1 - aRankM6Rate);
-            const pM6 = aProb * aRankM6Rate;
-
-            for (let u = 0; u <= maxUnits; u++) {
-                const probVal = row[u];
-                if (probVal < 1e-12) continue;
-
-                if (bProb > 0) {
-                    nextState[p + 1][u] += probVal * bProb;
-                }
-
-                const uDup = u + dupUnits <= nextMaxUnits ? u + dupUnits : nextMaxUnits;
-                const uM6 = u + m6Units <= nextMaxUnits ? u + m6Units : nextMaxUnits;
-                nextState[0][uDup] += probVal * pDup;
-                nextState[0][uM6] += probVal * pM6;
-            }
-        }
-
-        state = nextState;
-        maxUnits = nextMaxUnits;
-
-        const marginal = new Float64Array(maxUnits + 1);
-        let minU = maxUnits;
-        let hiU = 0;
-        for (let u = 0; u <= maxUnits; u++) {
-            let s = 0;
-            for (let p = 0; p < 10; p++) s += state[p][u];
-            marginal[u] = s;
-            if (s > 1e-10) {
-                if (u < minU) minU = u;
-                if (u > hiU) hiU = u;
-            }
-        }
-
-        const len = hiU - minU + 1;
-        const probs = new Float64Array(len);
-        const values = new Uint16Array(len);
-        for (let i = 0; i < len; i++) {
-            probs[i] = marginal[minU + i];
-            values[i] = (minU + i) * 4;
-        }
-
-        const aliasTable = buildAliasTable(probs);
-        aliasTable.values = values;
-        tables[m] = aliasTable;
-    }
-
-    return tables;
-}
-
 // Precompute tables once at module load (~10 ms)
-const AGENT_S_TABLES = buildSRankTables(AGENT_CONFIG);
-const WENGINE_S_TABLES = buildSRankTables(WENGINE_CONFIG);
-const AGENT_A_SIGNAL_TABLES = buildARankSignalTables(AGENT_CONFIG);
-const WENGINE_A_SIGNAL_TABLES = buildARankSignalTables(WENGINE_CONFIG);
-
-/**
- * Generates four 32-bit unsigned seeds for sfc32.
- * @param {number[]|undefined} seed
- */
-function createSeed(seed) {
-    if (Array.isArray(seed) && seed.length === 4) {
-        return seed.map(v => v >>> 0);
-    }
-    const buf = crypto.randomBytes(16);
-    return [
-        buf.readUInt32LE(0),
-        buf.readUInt32LE(4),
-        buf.readUInt32LE(8),
-        buf.readUInt32LE(12),
-    ];
-}
+const AGENT_S_TABLES = buildFiveStarTables(AGENT_CONFIG);
+const WENGINE_S_TABLES = buildFiveStarTables(WENGINE_CONFIG);
+const AGENT_A_SIGNAL_TABLES = buildFourStarCashbackTables({
+    fourStarBaseRate: AGENT_CONFIG.aRankBaseRate,
+    fourStarMaxRate: AGENT_CONFIG.aRankM6Rate,
+    dupReward: SIGNALS_A_RANK_DUP,
+    maxReward: SIGNALS_A_RANK_M6,
+    hardPity: AGENT_CONFIG.hardPity,
+    unitGcd: 4,
+});
+const WENGINE_A_SIGNAL_TABLES = buildFourStarCashbackTables({
+    fourStarBaseRate: WENGINE_CONFIG.aRankBaseRate,
+    fourStarMaxRate: WENGINE_CONFIG.aRankM6Rate,
+    dupReward: SIGNALS_A_RANK_DUP,
+    maxReward: SIGNALS_A_RANK_M6,
+    hardPity: WENGINE_CONFIG.hardPity,
+    unitGcd: 4,
+});
 
 /**
  * Runs a Monte Carlo gacha simulation for Zenless Zone Zero.
@@ -267,7 +108,6 @@ function runSimulation({
         s2 = (s2 + ((t + s3) | 0)) | 0;
     }
 
-    const INV_2_32 = 2.3283064365386963e-10;
     const results = new Uint16Array(iterations);
 
     const agentFirstTable = AGENT_S_TABLES[agentPity];
@@ -454,61 +294,18 @@ function runSimulation({
         if (pullsNeeded > maxPulls) maxPulls = pullsNeeded;
     }
 
-    // O(N) frequency histogram over Uint16Array for exact percentiles & CDF curve
-    const histogram = new Uint32Array(maxPulls + 1);
-    for (let i = 0; i < iterations; i++) {
-        histogram[results[i]]++;
-    }
-
-    const cdf = new Float32Array(maxPulls + 1);
-    let runningCount = 0;
-    for (let v = 0; v <= maxPulls; v++) {
-        runningCount += histogram[v];
-        cdf[v] = (runningCount / iterations) * 100;
-    }
-
-    const getPercentile = (fraction) => {
-        const threshold = Math.ceil(iterations * fraction);
-        let cumulative = 0;
-        for (let v = 0; v <= maxPulls; v++) {
-            cumulative += histogram[v];
-            if (cumulative >= threshold) return v;
-        }
-        return maxPulls;
-    };
-
-    const elapsedMs = performance.now() - t0;
-
-    return {
-        iterations,
+    return summarizeSimulationResults({
+        results,
         pulls,
         successCount,
-        successRate: (successCount / iterations) * 100,
-        mean: sumNetPulls / iterations,
-        meanGross: sumGrossPulls / iterations,
-        meanLeftoverOnSuccess: successCount > 0 ? sumLeftoverOnSuccess / successCount : 0,
-        hardGuarantee,
+        sumNetPulls,
+        sumGrossPulls,
+        sumLeftoverOnSuccess,
         maxPulls,
-        cdf,
-        percentiles: {
-            p50: getPercentile(0.50),
-            p75: getPercentile(0.75),
-            p90: getPercentile(0.90),
-            p99: getPercentile(0.99),
-        },
-        elapsedMs,
-    };
-}
-
-/**
- * Returns the exact S-Rank probability at a given 1-based pity pull number.
- */
-function getSRankRate(pityPull, config) {
-    if (pityPull < config.softPityStart) return config.baseRate;
-    if (pityPull < config.hardPity) {
-        return Math.min(1, config.baseRate + (pityPull - config.softPityStart + 1) * config.softPityStep);
-    }
-    return 1.0;
+        hardGuarantee,
+        iterations,
+        elapsedMs: performance.now() - t0,
+    });
 }
 
 /**
@@ -568,7 +365,7 @@ function simulateSingleSession({
         curAgentPity++;
         agentARankPity++;
 
-        const sRate = getSRankRate(curAgentPity, AGENT_CONFIG);
+        const sRate = getFiveStarRate(curAgentPity, AGENT_CONFIG);
         if (Math.random() < sRate) {
             const hitPity = curAgentPity;
             curAgentPity = 0;
@@ -617,7 +414,7 @@ function simulateSingleSession({
         curWenginePity++;
         wengineARankPity++;
 
-        const sRate = getSRankRate(curWenginePity, WENGINE_CONFIG);
+        const sRate = getFiveStarRate(curWenginePity, WENGINE_CONFIG);
         if (Math.random() < sRate) {
             const hitPity = curWenginePity;
             curWenginePity = 0;

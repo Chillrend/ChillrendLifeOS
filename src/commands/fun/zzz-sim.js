@@ -1,56 +1,29 @@
-const crypto = require('node:crypto');
 const {
     SlashCommandBuilder,
     EmbedBuilder,
     AttachmentBuilder,
-    ActionRowBuilder,
-    ButtonBuilder,
-    ButtonStyle,
 } = require('discord.js');
 const { runSimulation, simulateSingleSession } = require('../../services/zzzSimulator');
-const { renderProbabilityChart } = require('../../utils/zzzChartRenderer');
+const { renderProbabilityChart } = require('../../utils/gachaChartRenderer');
+const {
+    SESSION_TTL_MS,
+    createSessionStore,
+    formatSuccessRate,
+    buildProgressBar,
+    getEmbedColor,
+    formatMilestoneGap,
+    buildVerdictLine,
+    buildSessionButtons,
+    createSimComponentHandler,
+} = require('../../utils/gachaSimUI');
 
 const POLYCHROMES_PER_PULL = 160;
-const SESSION_TTL_MS = 60 * 60 * 1000; // 1 hour ephemeral pull session
-const MAX_SESSION_PULLS = 2500;
 const BUTTON_PREFIX = 'zzz_sim';
 
-// Ephemeral in-memory session store (cleared automatically after 1 hour or on bot restart)
-const sessions = new Map();
+const { sessions, createSession, getActiveSession } = createSessionStore(SESSION_TTL_MS);
 
-function createSession(userId, state) {
-    const id = crypto.randomBytes(6).toString('hex');
-    const now = Date.now();
-    const session = {
-        id,
-        userId,
-        createdAt: now,
-        expiresAt: now + SESSION_TTL_MS,
-        revision: 0,
-        original: { ...state },
-        current: { ...state },
-        rollStats: { total: 0, wins: 0, losses: 0 },
-    };
-
-    const timer = setTimeout(() => {
-        sessions.delete(id);
-    }, SESSION_TTL_MS);
-    if (typeof timer.unref === 'function') timer.unref();
-    session.timer = timer;
-
-    sessions.set(id, session);
-    return session;
-}
-
-function getActiveSession(sessionId) {
-    const session = sessions.get(sessionId);
-    if (!session) return null;
-    if (Date.now() > session.expiresAt) {
-        clearTimeout(session.timer);
-        sessions.delete(sessionId);
-        return null;
-    }
-    return session;
+function getTotalPulls(state) {
+    return state.tapes + Math.floor(state.polychromes / POLYCHROMES_PER_PULL);
 }
 
 function isSameState(a, b) {
@@ -70,71 +43,10 @@ function formatTargetLabel(targetMindscape, targetWengine) {
 }
 
 /**
- * Formats the exact success rate percentage without falsely rounding rare outcomes to 0% or 100%.
- */
-function formatSuccessRate(successCount, iterations, successRate) {
-    if (successCount === iterations) return '100.00%';
-    if (successCount === 0) return '0.00%';
-    if (successRate < 0.01) return '<0.01%';
-    if (successRate > 99.99) return '>99.99%';
-    return `${successRate.toFixed(2)}%`;
-}
-
-/**
- * Builds a 20-character ASCII progress bar for a 0..100 percentage.
- */
-function buildProgressBar(percent, width = 20) {
-    const clamped = Math.max(0, Math.min(100, percent));
-    const filled = Math.round((clamped / 100) * width);
-    const empty = width - filled;
-    return `[${'#'.repeat(filled)}${'-'.repeat(empty)}]`;
-}
-
-/**
- * Picks an embed color matching the outcome likelihood.
- */
-function getEmbedColor(successRate) {
-    if (successRate >= 90) return 0x2ECC71; // Green
-    if (successRate >= 75) return 0x1ABC9C; // Teal
-    if (successRate >= 50) return 0xF1C40F; // Gold
-    if (successRate >= 25) return 0xE67E22; // Orange
-    return 0xE74C3C;                        // Red
-}
-
-/**
- * Formats one strategy milestone line showing either surplus or pulls + polychromes needed.
- */
-function formatMilestoneGap(label, targetPulls, currentPulls, leftoverPolychromes) {
-    const diff = targetPulls - currentPulls;
-    if (diff <= 0) {
-        const surplus = Math.abs(diff);
-        const surplusText = surplus > 0 ? ` (+${surplus.toLocaleString('en-US')} surplus)` : '';
-        return `• **${label} (${targetPulls.toLocaleString('en-US')}):** ✅ Covered${surplusText}`;
-    }
-
-    const polyNeeded = Math.max(0, diff * POLYCHROMES_PER_PULL - leftoverPolychromes);
-    return `• **${label} (${targetPulls.toLocaleString('en-US')}):** Need **+${diff.toLocaleString('en-US')}** pulls (${polyNeeded.toLocaleString('en-US')} Polychromes)`;
-}
-
-/**
  * Builds an actionable verdict and pull-order note for the user's budget and target.
  */
 function buildStrategyAdvice(result, totalPulls, targetMindscape, targetWengine) {
-    const { successRate, meanLeftoverOnSuccess, hardGuarantee } = result;
-    const leftoverRounded = Math.round(meanLeftoverOnSuccess);
-
-    let verdict;
-    if (totalPulls >= hardGuarantee || result.successCount === result.iterations) {
-        verdict = `Locked in — guaranteed even in the absolute worst case (avg ~${leftoverRounded.toLocaleString('en-US')} pulls left over).`;
-    } else if (successRate >= 90) {
-        verdict = `Very strong odds — expect ~${leftoverRounded.toLocaleString('en-US')} pulls left over if you hit your target.`;
-    } else if (successRate >= 75) {
-        verdict = `Safe zone — solid odds (expect ~${leftoverRounded.toLocaleString('en-US')} leftover on success).`;
-    } else if (successRate >= 50) {
-        verdict = 'Coin-flip territory — consider saving up to the Safe (75%) mark before pulling.';
-    } else {
-        verdict = 'Risky budget — keep saving unless you are okay settling for a partial target.';
-    }
+    const verdict = buildVerdictLine(result, totalPulls);
 
     let orderTip = '';
     if (targetMindscape === 0 && targetWengine > 0) {
@@ -144,57 +56,6 @@ function buildStrategyAdvice(result, totalPulls, targetMindscape, targetWengine)
     }
 
     return `${verdict}${orderTip}`;
-}
-
-/**
- * Builds the interactive button row for an active (or expired) simulation session.
- */
-function buildSessionButtons(session, disabled = false) {
-    const { id, current, original } = session;
-    const totalPulls = current.tapes + Math.floor(current.polychromes / POLYCHROMES_PER_PULL);
-    const atCap = totalPulls >= MAX_SESSION_PULLS;
-    const unchanged = isSameState(current, original);
-
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:roll:${id}`)
-            .setLabel('🎲 Roll It!')
-            .setStyle(ButtonStyle.Success)
-            .setDisabled(disabled),
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:add10:${id}`)
-            .setLabel('+10 Pulls')
-            .setStyle(ButtonStyle.Primary)
-            .setDisabled(disabled || atCap),
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:add50:${id}`)
-            .setLabel('+50 Pulls')
-            .setStyle(ButtonStyle.Primary)
-            .setDisabled(disabled || atCap),
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:cashback:${id}`)
-            .setLabel(`Cashback: ${current.cashback ? 'ON' : 'OFF'}`)
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(disabled),
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:reset:${id}`)
-            .setLabel('↺ Reset')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(disabled || unchanged)
-    );
-}
-
-/**
- * Builds disabled buttons for an expired message when session is gone from memory.
- */
-function buildExpiredButtons(sessionId) {
-    return new ActionRowBuilder().addComponents(
-        new ButtonBuilder()
-            .setCustomId(`${BUTTON_PREFIX}:roll:${sessionId}`)
-            .setLabel('🎲 Session Expired')
-            .setStyle(ButtonStyle.Secondary)
-            .setDisabled(true)
-    );
 }
 
 /**
@@ -257,10 +118,10 @@ function buildSimulationPayload(session) {
     const strategyLines = [
         strategyAdvice,
         '',
-        formatMilestoneGap('To Average', meanTarget, totalPulls, leftoverPolychromes),
-        formatMilestoneGap('To Safe 75%', p75, totalPulls, leftoverPolychromes),
-        formatMilestoneGap('To Unlucky 90%', p90, totalPulls, leftoverPolychromes),
-        formatMilestoneGap('To Hard Guarantee', result.hardGuarantee, totalPulls, leftoverPolychromes),
+        formatMilestoneGap('To Average', meanTarget, totalPulls, leftoverPolychromes, POLYCHROMES_PER_PULL, 'Polychromes'),
+        formatMilestoneGap('To Safe 75%', p75, totalPulls, leftoverPolychromes, POLYCHROMES_PER_PULL, 'Polychromes'),
+        formatMilestoneGap('To Unlucky 90%', p90, totalPulls, leftoverPolychromes, POLYCHROMES_PER_PULL, 'Polychromes'),
+        formatMilestoneGap('To Hard Guarantee', result.hardGuarantee, totalPulls, leftoverPolychromes, POLYCHROMES_PER_PULL, 'Polychromes'),
         '',
         `*Interactive session expires <t:${expiresUnix}:R>.*`,
     ];
@@ -312,7 +173,14 @@ function buildSimulationPayload(session) {
         embeds: [embed],
         files: [chartAttachment],
         attachments: [],
-        components: [buildSessionButtons(session)],
+        components: [
+            buildSessionButtons({
+                buttonPrefix: BUTTON_PREFIX,
+                session,
+                totalPulls,
+                isUnchanged: isSameState(session.current, session.original),
+            }),
+        ],
     };
 }
 
@@ -393,7 +261,30 @@ function buildLiveRollEmbed(session, rollResult) {
         });
 }
 
+const handleComponent = createSimComponentHandler({
+    buttonPrefix: BUTTON_PREFIX,
+    commandName: 'zzz-sim',
+    getActiveSession,
+    getTotalPulls,
+    addPulls: (state, amount) => {
+        state.tapes += amount;
+    },
+    buildSimulationPayload,
+    runLiveRoll: (session) => simulateSingleSession({
+        pulls: getTotalPulls(session.current),
+        targetMindscape: session.current.targetMindscape,
+        targetWengine: session.current.targetWengine,
+        agentPity: session.current.agentPity,
+        agentGuaranteed: session.current.agentGuaranteed,
+        wenginePity: session.current.wenginePity,
+        wengineGuaranteed: session.current.wengineGuaranteed,
+        cashback: session.current.cashback,
+    }),
+    buildLiveRollEmbed,
+});
+
 module.exports = {
+    access: 'public',
     BUTTON_PREFIX,
     SESSION_TTL_MS,
     sessions,
@@ -497,82 +388,5 @@ module.exports = {
         }
     },
 
-    async handleComponent(interaction) {
-        const parts = interaction.customId.split(':');
-        if (parts.length !== 3 || parts[0] !== BUTTON_PREFIX) return;
-
-        const [, action, sessionId] = parts;
-        const session = getActiveSession(sessionId);
-
-        if (!session) {
-            try {
-                await interaction.update({ components: [buildExpiredButtons(sessionId)] });
-                await interaction.followUp({
-                    content: '⏳ This pull session has expired (sessions last 1 hour). Run `/zzz-sim` again to start a fresh session!',
-                    ephemeral: true,
-                });
-            } catch {
-                if (!interaction.replied && !interaction.deferred) {
-                    await interaction.reply({
-                        content: '⏳ This pull session has expired (sessions last 1 hour). Run `/zzz-sim` again to start a fresh session!',
-                        ephemeral: true,
-                    });
-                }
-            }
-            return;
-        }
-
-        // Handle "Roll It!" (runs 1 live trial with current session state)
-        if (action === 'roll') {
-            const totalPulls = session.current.tapes + Math.floor(session.current.polychromes / POLYCHROMES_PER_PULL);
-            const rollResult = simulateSingleSession({
-                pulls: totalPulls,
-                targetMindscape: session.current.targetMindscape,
-                targetWengine: session.current.targetWengine,
-                agentPity: session.current.agentPity,
-                agentGuaranteed: session.current.agentGuaranteed,
-                wenginePity: session.current.wenginePity,
-                wengineGuaranteed: session.current.wengineGuaranteed,
-                cashback: session.current.cashback,
-            });
-
-            session.rollStats.total++;
-            if (rollResult.success) session.rollStats.wins++;
-            else session.rollStats.losses++;
-
-            const rollEmbed = buildLiveRollEmbed(session, rollResult);
-            await interaction.reply({ embeds: [rollEmbed] });
-            return;
-        }
-
-        // Only the session owner can mutate budget/settings in-place
-        if (interaction.user.id !== session.userId) {
-            await interaction.reply({
-                content: '⛔ Only the user who ran `/zzz-sim` can adjust this session. Run `/zzz-sim` to start your own!',
-                ephemeral: true,
-            });
-            return;
-        }
-
-        const currentTotalPulls = session.current.tapes + Math.floor(session.current.polychromes / POLYCHROMES_PER_PULL);
-
-        if (action === 'add10') {
-            const add = Math.min(10, Math.max(0, MAX_SESSION_PULLS - currentTotalPulls));
-            session.current.tapes += add;
-        } else if (action === 'add50') {
-            const add = Math.min(50, Math.max(0, MAX_SESSION_PULLS - currentTotalPulls));
-            session.current.tapes += add;
-        } else if (action === 'cashback') {
-            session.current.cashback = !session.current.cashback;
-        } else if (action === 'reset') {
-            session.current = { ...session.original };
-        } else {
-            return;
-        }
-
-        session.revision++;
-        await interaction.deferUpdate();
-        const payload = buildSimulationPayload(session);
-        await interaction.editReply(payload);
-    },
+    handleComponent,
 };
